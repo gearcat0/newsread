@@ -154,6 +154,22 @@ describe('broker and agent', () => {
     expect(t.lines.filter((l) => l.startsWith('warn')).length).toBe(1) // said once, not on every retry
   })
 
+  it('whenPresent waits for an agent to turn up, and gives up on time or when told to', async () => {
+    const broker = new FetchBroker({ token: TOKEN })
+    cleanup.push(() => broker.close())
+    let t0 = Date.now()
+    expect(await broker.whenPresent(150)).toBe(false)
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(140)
+    t0 = Date.now()
+    expect(await broker.whenPresent(5000, () => Date.now() - t0 > 50)).toBe(false) // serve was told to stop
+    expect(Date.now() - t0).toBeLessThan(1000)
+    t0 = Date.now()
+    setTimeout(() => void broker.next(1000), 120) // the agent finds us
+    expect(await broker.whenPresent(5000)).toBe(true)
+    expect(Date.now() - t0).toBeLessThan(1000)
+    expect(await broker.whenPresent(5000)).toBe(true) // already here: no wait
+  })
+
   it('a short token is refused when the broker is made', () => {
     expect(() => new FetchBroker({ token: 'short' })).toThrow(/at least 16 characters/)
   })

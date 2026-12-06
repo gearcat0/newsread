@@ -72,6 +72,17 @@ export class FetchBroker {
     return this.#waiters.size > 0 || this.#inflight.size > 0 || Date.now() - this.#lastSeen < this.#o.agentGoneMs
   }
 
+  /**
+   * Wait until an agent is present, at most `timeoutMs`, or until `giveUp`
+   * says so. Resolves to whether one is. For the start of `serve`: an agent
+   * that was connected to the last run needs a few seconds to find this one.
+   */
+  async whenPresent(timeoutMs: number, giveUp: () => boolean = () => false): Promise<boolean> {
+    const until = Date.now() + timeoutMs
+    while (!this.agentPresent && Date.now() < until && !giveUp()) await new Promise((r) => setTimeout(r, 100))
+    return this.agentPresent
+  }
+
   /** The HttpClient the pipeline uses for sites with `fetch.backend: 'agent'`. */
   readonly http: HttpClient = {
     get: (url, opts = {}) =>

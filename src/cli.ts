@@ -126,8 +126,11 @@ function needRelays(config: Config): boolean {
   return false
 }
 
+/** On `serve`'s first pass, how long to wait for the fetch agent to reconnect. Its retries after losing us come at 5s, 10s and 20s. */
+const AGENT_START_WAIT_MS = 45_000
+
 /** Run until SIGINT/SIGTERM. Scrape ticks and publish polls never overlap themselves. */
-async function serve(ctx: Ctx, bot: Bot, everyMs: number, onlySite: string | undefined): Promise<number> {
+async function serve(ctx: Ctx, bot: Bot, everyMs: number, onlySite: string | undefined, broker?: FetchBroker): Promise<number> {
   const log = ctx.log
   let stopping = false
   let wake: (() => void) | undefined
@@ -158,11 +161,25 @@ async function serve(ctx: Ctx, bot: Bot, everyMs: number, onlySite: string | und
   }, pollMs)
   poller.unref()
   let lastAbout = Date.now()
+  let firstPass = true
+  const viaAgent = (s: Config['sites'][number]): boolean => !!broker && s.fetch?.backend === 'agent'
   while (!stopping) {
-    const sites = bot.sitesToScrape().filter((s) => !onlySite || s.id === onlySite)
+    // Sites we fetch ourselves go first, so a slow or absent agent never holds them up.
+    const sites = bot
+      .sitesToScrape()
+      .filter((s) => !onlySite || s.id === onlySite)
+      .sort((a, b) => Number(viaAgent(a)) - Number(viaAgent(b)))
     if (!sites.length) log.info('nothing to scrape (no subscribers yet, and no site is marked always)')
     for (const site of sites) {
       if (stopping) break
+      // We scrape the moment we start, and an agent that was talking to the
+      // last run needs a few seconds to find this one. Without this its sites
+      // would lose the first pass and wait a whole interval.
+      if (firstPass && broker && viaAgent(site) && !broker.agentPresent) {
+        log.info(`fetch agent: not connected yet; waiting up to ${AGENT_START_WAIT_MS / 1000}s before scraping its sites`)
+        await broker.whenPresent(AGENT_START_WAIT_MS, () => stopping)
+        if (stopping) break
+      }
       try {
         await runSite(site, ctx)
       } catch (e) {
@@ -174,6 +191,7 @@ async function serve(ctx: Ctx, bot: Bot, everyMs: number, onlySite: string | und
       lastAbout = Date.now()
       await bot.postAbout().catch((e: Error) => log.warn(`about memo: ${e.message}`))
     }
+    firstPass = false
     if (!stopping) await nap(everyMs)
   }
   clearInterval(poller)
@@ -387,7 +405,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         console.error(`serving as ${identity.address} (nostr ${identity.nostr.pubHex}) on ${config.relays.join(', ')}`)
         const broker = await startBroker(config, ctx)
         try {
-          return await serve(ctx, createBot(ctx, identity), everyMs, values.site)
+          return await serve(ctx, createBot(ctx, identity), everyMs, values.site, broker)
         } finally {
           broker?.close()
         }
