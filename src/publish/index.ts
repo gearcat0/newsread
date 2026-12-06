@@ -7,7 +7,7 @@
 //           once one has all of it, or — when none has finished within
 //           seedTimeoutMs — once the webseed still answers. A pointer is only
 //           honest if something is serving it.
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import type { PublishConfig } from '../config.js'
 import type { Secrets } from '../secrets.js'
 import type { BoxRecord, PublishRecord } from '../state.js'
@@ -144,6 +144,45 @@ export async function stage(p: Publisher, input: StageInput, now: Date, log: Pub
   const took = p.boxes.filter((b) => rec.boxes[b.name]?.added).length
   log.info(`staged ${name} (${t.infohash}) on ${took === p.boxes.length ? '' : `${took} of `}${p.boxes.length} seed box${p.boxes.length === 1 ? '' : 'es'}`)
   return rec
+}
+
+/** A box that refuses this many torrents in a row is left until the next pass. */
+const REFILL_GIVE_UP = 3
+
+/**
+ * Give each box the torrents it never took. `poll` stops looking at a letter
+ * once it is announced, so a box that was down or broken when the letter was
+ * staged would otherwise never get it. Only what `recs` says is missing is
+ * added, so a pass with nothing missing asks the boxes nothing. A box that
+ * refuses several in a row is taken to be down and left until the next pass;
+ * one torrent it will not take does not keep it from the rest. Returns how
+ * many torrents were added.
+ */
+export async function refill(p: Publisher, recs: PublishRecord[], now: Date, log: PublishLog): Promise<number> {
+  let total = 0
+  for (const box of p.boxes) {
+    const missing = recs.filter((r) => !r.boxes[box.name]?.added && existsSync(r.torrentFile))
+    let added = 0
+    let refused = 0
+    let lastError = ''
+    for (let i = 0; i < missing.length && refused < REFILL_GIVE_UP; i++) {
+      const rec = missing[i]!
+      try {
+        await box.add(new Uint8Array(readFileSync(rec.torrentFile)), rec.infohash, { name: rec.name, bytes: new Uint8Array(0) })
+        rec.boxes[box.name] = { added: now.toISOString(), progress: 0 }
+        added++
+        refused = 0
+      } catch (e) {
+        rec.boxes[box.name] = { error: (lastError = errText(e)) }
+        refused++
+      }
+    }
+    if (added) log.info(`${box.name}: added ${added} torrent${added === 1 ? '' : 's'} it was missing`)
+    const left = missing.length - added
+    if (left) log.warn(`${box.name}: still missing ${left} announced torrent${left === 1 ? '' : 's'}: ${lastError}`)
+    total += added
+  }
+  return total
 }
 
 export type Readiness = 'ready' | 'waiting'

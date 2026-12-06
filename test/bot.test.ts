@@ -121,6 +121,38 @@ describe('Bot.publishPending', () => {
     t.bot.close()
   })
 
+  it('gives a box the announced letters it missed, once it takes torrents again', async () => {
+    const t = await setup()
+    const dl = new FakeBox('dl')
+    let dlUp = false
+    let dlAsked = 0
+    const add = dl.add.bind(dl)
+    dl.add = async (m, h) => {
+      dlAsked++
+      if (!dlUp) throw new Error('dl: core.add_torrent_file: Unknown method')
+      await add(m, h)
+    }
+    t.bot.o.publisher!.boxes.push(dl)
+    t.box.progressNow = 1
+    expect(await t.bot.publishPending()).toBe(1) // staged on box1 only, and announced on its copy
+    const rec = t.state.data.stories['https://www.theguardian.com/x']!.publish!
+    expect(rec.boxes['dl']).toEqual({ error: 'dl: core.add_torrent_file: Unknown method' })
+
+    await t.bot.publishPending() // still down: asked once more, still missing
+    expect(dl.have.size).toBe(0)
+    dlUp = true
+    await t.bot.publishPending()
+    expect(dl.have.has(rec.infohash)).toBe(true)
+    expect(rec.boxes['dl']).toEqual({ added: '2026-11-11T12:00:00.000Z', progress: 0 })
+    expect(JSON.parse(readFileSync(t.config.stateFile, 'utf8')).stories['https://www.theguardian.com/x'].publish.boxes.dl.added).toBeTruthy()
+
+    const asked = dlAsked
+    await t.bot.publishPending() // nothing missing: the boxes are not asked anything
+    expect(dlAsked).toBe(asked)
+    expect(t.relay.events).toHaveLength(1)
+    t.bot.close()
+  })
+
   it('announces on the webseed alone once no box finishes in time — but only if it answers', async () => {
     const t = await setup()
     await t.bot.publishPending()

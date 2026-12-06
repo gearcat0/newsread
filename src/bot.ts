@@ -12,7 +12,7 @@ import { aboutArgs, buildAbout, memoContentHash } from './memo.js'
 import { inlineEvent, pointerEvent } from './nostr/announce.js'
 import { RelayClient, type RelayClientOptions } from './nostr/relay.js'
 import type { Logger } from './pipeline.js'
-import { type Publisher, poll, stage } from './publish/index.js'
+import { type Publisher, poll, refill, stage } from './publish/index.js'
 import { THING_KIND, type NostrEvent } from './souspli.js'
 import type { StateStore, StoryRecord } from './state.js'
 import { wantedSites } from './subscribe.js'
@@ -77,6 +77,12 @@ export class Bot {
         }
         state.save()
       }
+      // Announced letters are not polled again, so a box that missed one is
+      // topped up here.
+      const announced = Object.values(state.data.stories).flatMap((s) =>
+        s.publish && s.publish.envelopeHash === s.envelopeHash && urls.every((u) => s.publish!.announced[u]) ? [s.publish] : []
+      )
+      if (await refill(publisher, announced, this.#now(), log)) state.save()
     } finally {
       this.#publishing = false
     }
