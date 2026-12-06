@@ -75,7 +75,9 @@ export async function runAgent(o: AgentOptions): Promise<number> {
         wait = o.retryMs ?? 5_000
       } catch (e) {
         if (stopped()) return
-        if (!down) o.log.warn(`broker ${base}: ${(e as Error).message}; retrying`)
+        // Node's fetch says only "fetch failed"; the reason is in the cause.
+        const why = ((e as Error).cause as Error | undefined)?.message ?? (e as Error).message
+        if (!down) o.log.warn(`broker ${base}: ${why}; retrying`)
         down = true
         await sleep(wait)
         wait = Math.min(60_000, wait * 2)
