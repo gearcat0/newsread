@@ -141,7 +141,8 @@ export async function stage(p: Publisher, input: StageInput, now: Date, log: Pub
     announced: {}
   }
   for (const box of p.boxes) rec.boxes[box.name] = await addToBox(box, rec, t.metainfo, input.tar, now, log)
-  log.info(`staged ${name} (${t.infohash}) on ${p.boxes.length} seed box${p.boxes.length === 1 ? '' : 'es'}`)
+  const took = p.boxes.filter((b) => rec.boxes[b.name]?.added).length
+  log.info(`staged ${name} (${t.infohash}) on ${took === p.boxes.length ? '' : `${took} of `}${p.boxes.length} seed box${p.boxes.length === 1 ? '' : 'es'}`)
   return rec
 }
 

@@ -12,7 +12,7 @@ import { Deluge } from '../src/publish/seedbox/deluge.js'
 import { Rtorrent, xmlRpcCall, xmlRpcResult } from '../src/publish/seedbox/rtorrent.js'
 import { DirWebSeed, S3WebSeed, SshWebSeed, shellQuote, signV4, type SshRunner } from '../src/publish/webseed.js'
 import { bodySummary, failed, type FetchLike } from '../src/publish/types.js'
-import { createPublisher } from '../src/publish/index.js'
+import { createPublisher, stage, type Publisher } from '../src/publish/index.js'
 import { defineConfig } from '../src/config.js'
 
 interface Call {
@@ -152,6 +152,42 @@ describe('Deluge', () => {
     expect(await d.progress(HASH)).toBeCloseTo(0.42)
   })
 
+  it('re-attaches the web UI when a restart detached it under a session that is still good', async () => {
+    let connected = true
+    let logins = 0
+    let connects = 0
+    const f = fakeFetch((c) => {
+      const { method, id } = JSON.parse(c.body as string) as { method: string; id: number }
+      const ok = (result: unknown, headers: Record<string, string> = {}): Response => json({ result, error: null, id }, { headers })
+      if (method === 'auth.login') return logins++, ok(true, { 'set-cookie': '_session_id=s' })
+      if (method === 'web.connected') return ok(connected)
+      if (method === 'web.get_hosts') return ok([['host1', '127.0.0.1', 58846, 'Online']])
+      if (method === 'web.connect') return connects++, (connected = true), ok(null)
+      // as deluge-web answers any core.* call while it has no daemon
+      if (!connected) return json({ result: null, error: { message: 'Unknown method', code: 2 }, id })
+      if (method === 'core.add_torrent_file') return ok(HASH)
+      return ok({ progress: 100 })
+    })
+    const d = new Deluge({ name: 'dl', url: 'http://box', password: 'x', fetch: f })
+    expect(await d.progress(HASH)).toBe(1)
+    connected = false // deluge-web restarted; the cookie still works
+    await d.add(META, HASH, opts)
+    connected = false
+    expect(await d.progress(HASH)).toBe(1)
+    expect({ logins, connects }).toEqual({ logins: 1, connects: 2 })
+  })
+
+  it('a method the daemon really lacks is reported after one re-attach, not retried forever', async () => {
+    const f = fakeFetch((c) => {
+      const { method, id } = JSON.parse(c.body as string) as { method: string; id: number }
+      if (method === 'auth.login') return json({ result: true, error: null, id }, { headers: { 'set-cookie': '_session_id=s' } })
+      if (method === 'web.connected') return json({ result: true, error: null, id })
+      return json({ result: null, error: { message: 'Unknown method', code: 2 }, id })
+    })
+    await expect(new Deluge({ name: 'dl', url: 'http://box', password: 'x', fetch: f }).progress(HASH)).rejects.toThrow(/dl: core\.get_torrent_status: Unknown method/)
+    expect(f.calls.length).toBe(5) // login, connected, call, connected, call
+  })
+
   it('a duplicate add is success when the torrent is there', async () => {
     const f = fakeFetch((c) => {
       const { method, id } = JSON.parse(c.body as string) as { method: string; id: number }
@@ -233,6 +269,31 @@ describe('rTorrent', () => {
     await r.remove(HASH)
     present = true
     await expect(r.remove(HASH)).rejects.toThrow(/d\.erase/)
+  })
+})
+
+describe('stage', () => {
+  it('says how many boxes took the torrent, not how many are configured', async () => {
+    const dir = mkdtempSync(join(process.env['NEWSREAD_TEST_TMP'] ?? tmpdir(), 'newsread-stage-'))
+    const box = (name: string, up: boolean) => ({
+      name,
+      kind: 'fake' as const,
+      add: async () => {
+        if (!up) throw new Error(`${name}: core.get_torrent_status: Unknown method`)
+      },
+      progress: async () => 0,
+      remove: async () => undefined
+    })
+    const webseed = new DirWebSeed({ dir: join(dir, 'www'), baseUrl: 'https://seed.example/t' })
+    const lines: string[] = []
+    const log = { info: (m: string) => void lines.push(m), warn: (m: string) => void lines.push(`warn: ${m}`) }
+    const input = { tar: new Uint8Array(2048), envelopeHash: '01234567'.repeat(8), type: 'article', outFile: join(dir, 'story.thing') }
+    const some: Publisher = { webseed, boxes: [box('a', true), box('dl', false), box('c', true)], trackers: [], seedTimeoutMs: 1 }
+    const rec = await stage(some, input, new Date('2026-12-06T00:00:00Z'), log)
+    expect(rec.boxes['dl']).toEqual({ error: 'dl: core.get_torrent_status: Unknown method' })
+    expect(lines.at(-1)).toMatch(/^staged article-01234567\.thing \([0-9a-f]{40}\) on 2 of 3 seed boxes$/)
+    await stage({ ...some, boxes: [box('a', true)] }, input, new Date('2026-12-06T00:00:00Z'), log)
+    expect(lines.at(-1)).toMatch(/\) on 1 seed box$/)
   })
 })
 
