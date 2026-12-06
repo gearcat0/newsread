@@ -45,28 +45,42 @@ export class Deluge implements SeedBox {
     const cookie = /\b_session_id=([^;]+)/.exec(res.headers.get('set-cookie') ?? '')?.[1]
     if (reply.result !== true || !cookie) throw new PublishError(`${this.name}: login refused`)
     this.#cookie = `_session_id=${cookie}`
-    const connected = await this.#call('web.connected', [])
-    if (connected !== true) {
-      const hosts = (await this.#call('web.get_hosts', [])) as unknown[][]
-      const first = hosts[0]?.[0]
-      if (typeof first !== 'string') throw new PublishError(`${this.name}: the web UI knows no daemon to connect to`)
-      await this.#call('web.connect', [first])
-    }
+    await this.#connect()
+  }
+
+  /** Attach the web UI to its daemon if it is not attached. */
+  async #connect(): Promise<void> {
+    if ((await this.#call('web.connected', [])) === true) return
+    const hosts = (await this.#call('web.get_hosts', [])) as unknown[][]
+    const first = hosts[0]?.[0]
+    if (typeof first !== 'string') throw new PublishError(`${this.name}: the web UI knows no daemon to connect to`)
+    await this.#call('web.connect', [first])
   }
 
   async #call(method: string, params: unknown[]): Promise<unknown> {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let relogged = false
+    let reconnected = false
+    for (;;) {
       if (!this.#cookie && method !== 'auth.login') await this.#login()
       const { reply } = await this.#raw(method, params)
       // Code 1 is "Not authenticated" — the session expired.
-      if (reply.error?.code === 1 && attempt === 0) {
+      if (reply.error?.code === 1 && !relogged) {
+        relogged = true
         this.#cookie = undefined
+        continue
+      }
+      // The web UI only knows the daemon's methods while it is attached to it.
+      // A restart of deluge-web or deluged detaches it, yet our session can
+      // outlive that (deluge-web keeps sessions in web.conf), so no fresh
+      // login comes along to re-attach: do it here, once, and ask again.
+      if (reply.error && !reconnected && method.startsWith('core.') && /unknown method/i.test(reply.error.message ?? '')) {
+        reconnected = true
+        await this.#connect()
         continue
       }
       if (reply.error) throw new PublishError(`${this.name}: ${method}: ${reply.error.message ?? 'error'}`)
       return reply.result
     }
-    throw new PublishError(`${this.name}: not authenticated after a fresh login`)
   }
 
   async add(metainfo: Uint8Array, infohash: string, opts: SeedBoxAddOptions): Promise<void> {
