@@ -32,6 +32,8 @@ export interface Flags {
 export interface Ctx {
   config: Config
   http: HttpClient
+  /** Set by `serve` when a fetch agent is configured: fetches for sites with `fetch.backend: 'agent'`. */
+  agentHttp?: HttpClient
   state: StateStore
   signer: Signer
   /** Bound into every article as Author.ek (the identity's Nostr key). */
@@ -61,9 +63,14 @@ interface Page {
   meta: ArticleMeta
 }
 
+/** Who fetches for this site: the agent if the site asks for it and there is a broker, else we do. */
+export function httpFor(site: Site, ctx: Ctx): HttpClient {
+  return site.fetch?.backend === 'agent' && ctx.agentHttp ? ctx.agentHttp : ctx.http
+}
+
 async function loadPage(url: string, site: Site, ctx: Ctx, hint: FeedHint | undefined): Promise<Page | { error: string }> {
   const cfg = ctx.config
-  const res = await ctx.http.get(url, { maxBytes: cfg.maxHtmlBytes, ...(site.fetch?.headers ? { headers: site.fetch.headers } : {}) })
+  const res = await httpFor(site, ctx).get(url, { maxBytes: cfg.maxHtmlBytes, ...(site.fetch?.headers ? { headers: site.fetch.headers } : {}) })
   if (res.status < 200 || res.status >= 300) return { error: `HTTP ${res.status}` }
   const ct = res.headers.get('content-type') ?? ''
   if (ct && !/html|xml/i.test(ct)) return { error: `not an HTML page (${ct})` }
@@ -107,7 +114,7 @@ export async function processUrl(url: string, site: Site, ctx: Ctx, hint?: FeedH
     applyDateline(ir)
     if (!ir.blocks.length) return { kind: 'skipped', url: canonical, reason: 'empty body after extraction' }
 
-    const media = await resolveMedia(ir, ctx.http, { media: cfg.media, policy: site.imagePolicy ?? {} })
+    const media = await resolveMedia(ir, httpFor(site, ctx), { media: cfg.media, policy: site.imagePolicy ?? {} })
     const flat = flatten(ir, media, { limits: cfg.limits, retrieved: localIsoDate(ctx.now()) })
     const allWarnings = [...flat.warnings, ...media.failed.map((f) => `media failed: ${f.url} (${f.reason})`)]
 
@@ -171,7 +178,7 @@ export async function runSite(site: Site, ctx: Ctx, opts: RunOptions = {}): Prom
   // would hide the whole feed) while still recording the new validators.
   const feedState = ctx.flags.refresh ? { get: () => undefined, set: ctx.state.feedState.set } : ctx.state.feedState
   const found = await discoverer.discover(site, {
-    http: ctx.http,
+    http: httpFor(site, ctx),
     feedState,
     now: ctx.now,
     log: (m) => ctx.log.warn(`[${site.id}] ${m}`)

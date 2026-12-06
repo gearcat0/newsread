@@ -11,8 +11,23 @@ export interface FetchOptions {
   headers?: Record<string, string>
   /** Reserved for a later Netscape cookies.txt loader. */
   cookieFile?: string
-  /** Reserved for a later headless backend. */
-  backend?: 'fetch'
+  /**
+   * 'agent': `serve` does not fetch this site itself; it hands every URL (feed,
+   * pages, images) to a `newsread agent` running where the site answers. Needs
+   * `fetchAgent.listen`; without it, and in `run` and `fetch`, the site is
+   * fetched directly.
+   */
+  backend?: 'fetch' | 'agent'
+}
+
+/** The fetch agent: see README → Sites that refuse a server. */
+export interface FetchAgentConfig {
+  /** `serve` side: `host:port` to accept the agent on. Keep it off the public internet. */
+  listen?: string
+  /** `agent` side: where the broker is, e.g. http://dev:8765 */
+  url?: string
+  /** `agent` side: the gap between two requests to one host. */
+  delayMs: number
 }
 
 export interface ImagePolicy {
@@ -142,12 +157,14 @@ export interface Config {
   about: AboutConfig
   /** 'subscribed': only scrape sites somebody has subscribed to (or marked `always`). */
   scrape: 'all' | 'subscribed'
+  fetchAgent?: FetchAgentConfig
   /** `serve`'s scrape interval. */
   serveEveryMs: number
   sites: Site[]
 }
 
-export type UserConfig = Partial<Omit<Config, 'sites' | 'media' | 'limits' | 'publish' | 'about'>> & {
+export type UserConfig = Partial<Omit<Config, 'sites' | 'media' | 'limits' | 'publish' | 'about' | 'fetchAgent'>> & {
+  fetchAgent?: Partial<FetchAgentConfig>
   media?: Partial<MediaConfig>
   limits?: Partial<LimitsConfig>
   publish?: Partial<PublishConfig>
@@ -220,10 +237,15 @@ export function defineConfig(user: UserConfig): Config {
     if (!Array.isArray(s.hosts) || s.hosts.length === 0) throw new ConfigError(`site ${s.id}: hosts must be a non-empty array`)
     if (!Array.isArray(s.feeds)) throw new ConfigError(`site ${s.id}: feeds must be an array`)
     for (const f of s.feeds) if (!isHttpUrl(f)) throw new ConfigError(`site ${s.id}: feed is not an http(s) URL: ${f}`)
+    const backend = s.fetch?.backend
+    if (backend !== undefined && backend !== 'fetch' && backend !== 'agent') throw new ConfigError(`site ${s.id}: fetch.backend must be 'fetch' or 'agent'`)
   }
   for (const r of user.relays ?? []) if (!/^wss?:\/\/[^\s]+$/.test(r)) throw new ConfigError(`relay is not a ws(s) URL: ${r}`)
   if (user.scrape !== undefined && user.scrape !== 'all' && user.scrape !== 'subscribed') throw new ConfigError(`scrape must be 'all' or 'subscribed'`)
-  const { sites, media, limits, publish, about, ...rest } = user
+  const fa = user.fetchAgent
+  if (fa?.listen !== undefined && !parseListen(fa.listen)) throw new ConfigError(`fetchAgent.listen must be host:port, e.g. 100.64.0.1:8765: ${JSON.stringify(fa.listen)}`)
+  if (fa?.url !== undefined && !isHttpUrl(fa.url)) throw new ConfigError(`fetchAgent.url is not an http(s) URL: ${JSON.stringify(fa.url)}`)
+  const { sites, media, limits, publish, about, fetchAgent, ...rest } = user
   return {
     ...DEFAULTS,
     ...stripUndefined(rest),
@@ -231,8 +253,17 @@ export function defineConfig(user: UserConfig): Config {
     limits: { ...DEFAULT_LIMITS, ...stripUndefined(limits ?? {}) },
     about: { ...DEFAULTS.about, ...stripUndefined(about ?? {}) },
     ...(publish ? { publish: checkPublish(publish) } : {}),
+    ...(fetchAgent ? { fetchAgent: { delayMs: 5000, ...stripUndefined(fetchAgent) } } : {}),
     sites
   }
+}
+
+/** `host:port` or `[v6]:port` → its parts. */
+export function parseListen(s: string): { host: string; port: number } | undefined {
+  const m = /^(?:\[([0-9a-fA-F:]+)\]|([^\s:\[\]]+)):(\d{1,5})$/.exec(s)
+  if (!m) return undefined
+  const port = Number(m[3])
+  return port <= 65535 ? { host: (m[1] ?? m[2])!, port } : undefined
 }
 
 const BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/

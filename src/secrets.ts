@@ -4,7 +4,8 @@
 //
 //   {
 //     "seedboxes": { "<name>": { "username": "...", "password": "..." } },
-//     "webseed":   { "accessKeyId": "...", "secretAccessKey": "..." }
+//     "webseed":   { "accessKeyId": "...", "secretAccessKey": "..." },
+//     "fetchAgent": { "token": "..." }
 //   }
 import { existsSync, readFileSync, statSync } from 'node:fs'
 
@@ -18,6 +19,8 @@ export interface Secrets {
   file?: string
   seedboxes: Record<string, BoxSecret>
   webseed?: { accessKeyId: string; secretAccessKey: string }
+  /** Shared by `serve` and `agent`: whoever has it may take fetch jobs and answer them. */
+  fetchAgent?: { token: string }
 }
 
 export class SecretsError extends Error {
@@ -62,5 +65,7 @@ export function loadSecrets(file: string): Secrets {
   if (w && (typeof w.accessKeyId !== 'string' || typeof w.secretAccessKey !== 'string')) {
     throw new SecretsError(`${file}: webseed needs accessKeyId and secretAccessKey strings`)
   }
-  return { file, seedboxes, ...(w ? { webseed: { accessKeyId: w.accessKeyId, secretAccessKey: w.secretAccessKey } } : {}) }
+  const a = o.fetchAgent
+  if (a && (typeof a.token !== 'string' || a.token.length < 16)) throw new SecretsError(`${file}: fetchAgent.token must be a string of at least 16 characters`)
+  return { file, seedboxes, ...(w ? { webseed: { accessKeyId: w.accessKeyId, secretAccessKey: w.secretAccessKey } } : {}), ...(a ? { fetchAgent: { token: a.token } } : {}) }
 }

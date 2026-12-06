@@ -2,7 +2,10 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { type Config, ConfigError, expandPath, genericSite, loadConfig, siteForUrl } from './config.js'
+import { FetchBroker } from './agent/broker.js'
+import { guardedFetch } from './agent/guard.js'
+import { runAgent } from './agent/worker.js'
+import { type Config, ConfigError, expandPath, genericSite, loadConfig, parseListen, siteForUrl } from './config.js'
 import { createHttpClient } from './http.js'
 import { type Identity, loadOrCreateIdentity } from './identity.js'
 import { StateStore } from './state.js'
@@ -42,6 +45,10 @@ publishing (needs \`publish\` and \`relays\` in the config):
                                              push a throwaway file through the webseed to one seed
                                              box, wait for 100%, then for each tracker to list the
                                              box as a seeder (nothing is announced)
+
+sites that refuse a server (needs \`fetchAgent\` in the config, and its token in the secrets file):
+  newsread agent                             run where those sites answer: fetch what \`serve\` asks
+                                             for and hand the bytes back (nothing is kept here)
 
 global options:
   --config <path>    config module (default: newsread.config.ts)
@@ -172,6 +179,53 @@ async function serve(ctx: Ctx, bot: Bot, everyMs: number, onlySite: string | und
   clearInterval(poller)
   bot.close()
   ctx.state.save()
+  return 0
+}
+
+/** Start the broker `serve` hands agent-fetched sites to, if the config asks for one. */
+async function startBroker(config: Config, ctx: Ctx): Promise<FetchBroker | undefined> {
+  const wanting = config.sites.filter((s) => s.fetch?.backend === 'agent').map((s) => s.id)
+  const listen = config.fetchAgent?.listen
+  if (!listen) {
+    if (wanting.length) ctx.log.warn(`no fetchAgent.listen in the config, so ${wanting.join(', ')} will be fetched from here`)
+    return undefined
+  }
+  const secrets = loadSecrets(expandPath(config.secretsFile))
+  if (!secrets.fetchAgent) throw new SecretsError(`fetchAgent.listen is set, but ${secrets.file ?? 'the secrets file'} has no fetchAgent.token`)
+  const { host, port } = parseListen(listen)!
+  const broker = new FetchBroker({ token: secrets.fetchAgent.token, log: ctx.log })
+  await broker.listen(host, port)
+  ctx.agentHttp = broker.http
+  ctx.log.info(`fetch agent: waiting on ${listen} for ${wanting.join(', ') || 'no site (none has fetch.backend: \'agent\')'}`)
+  return broker
+}
+
+/** `newsread agent`: fetch for a `serve` elsewhere until SIGINT/SIGTERM. */
+async function agent(config: Config, log: Logger): Promise<number> {
+  const url = config.fetchAgent?.url
+  if (!url) {
+    console.error("no fetchAgent.url in the config — add `fetchAgent: { url: 'http://<serve host>:<port>' }`")
+    return 2
+  }
+  const secrets = loadSecrets(expandPath(config.secretsFile))
+  if (!secrets.fetchAgent) {
+    console.error(`${secrets.file ?? 'the secrets file'} has no fetchAgent.token (the same one \`serve\` has)`)
+    return 2
+  }
+  const stop = new AbortController()
+  process.on('SIGINT', () => stop.abort())
+  process.on('SIGTERM', () => stop.abort())
+  const http = createHttpClient({
+    userAgent: config.userAgent,
+    perHostDelayMs: config.fetchAgent!.delayMs,
+    timeoutMs: config.timeoutMs,
+    retries: config.retries,
+    defaultMaxBytes: config.maxHtmlBytes,
+    fetchImpl: guardedFetch()
+  })
+  log.info(`fetching for ${url}, one request per host every ${config.fetchAgent!.delayMs / 1000}s`)
+  const done = await runAgent({ brokerUrl: url, token: secrets.fetchAgent.token, http, log, signal: stop.signal })
+  log.info(`stopped after ${done} fetch${done === 1 ? '' : 'es'}`)
   return 0
 }
 
@@ -331,8 +385,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
           return 2
         }
         console.error(`serving as ${identity.address} (nostr ${identity.nostr.pubHex}) on ${config.relays.join(', ')}`)
-        return await serve(ctx, createBot(ctx, identity), everyMs, values.site)
+        const broker = await startBroker(config, ctx)
+        try {
+          return await serve(ctx, createBot(ctx, identity), everyMs, values.site)
+        } finally {
+          broker?.close()
+        }
       }
+      case 'agent':
+        return await agent(await loadConfig(configPath), consoleLogger(flags.debug))
       case 'publish': {
         const config = await loadConfig(configPath)
         if (!needRelays(config)) return 2
