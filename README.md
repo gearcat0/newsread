@@ -302,6 +302,60 @@ Things that went wrong while setting these up, and what newsread now says:
 - rTorrent behind nginx answering 403 to a correct login. nginx can't open its
   `auth_basic_user_file`; check the name and that `www-data` can read it.
 
+## Sites that refuse a server
+
+Some sites answer a home connection but refuse a datacenter address: an HTTP
+451, or a connection cut before any reply. `serve` usually runs on a server, so
+for those sites it can hand the fetching to a **fetch agent**: a second, small
+newsread process on a machine the site does answer.
+
+```
+serve (server)                          agent (home)
+  wants a feed, page or image  ─▶ queue ◀─ asks for work (it connects out to serve)
+  extracts, signs, publishes   ◀─ bytes ─── fetches it, politely, and posts it back
+```
+
+Mark the sites, and say where the two halves meet. The same block can sit in
+both machines' configs; each side reads its own half:
+
+```ts
+export default defineConfig({
+  fetchAgent: {
+    listen: '100.64.0.1:8765',   // serve: accept the agent here (a VPN address, never a public one)
+    url: 'http://server:8765',   // agent: where serve is
+    // delayMs: 5000,            // agent: gap between two requests to one host
+  },
+  sites: [
+    { id: 'example', hosts: ['example.com'], feeds: ['…'], fetch: { backend: 'agent' } }
+  ]
+})
+```
+
+Both machines need the same token in `secrets.json` (16 characters or more):
+
+```json
+{ "fetchAgent": { "token": "…" } }
+```
+
+Then run `pnpm newsread agent` on the home machine and leave it running.
+
+- **Only `serve` uses the agent.** `run` and `fetch` always fetch from where
+  they are run, as does `serve` when `fetchAgent.listen` is not set.
+- **When the agent is off**, those sites fail fast with `no fetch agent is
+  connected` and are tried again on the next tick. Other sites are unaffected.
+- **The agent keeps nothing.** No state, no key, no articles: it fetches a URL
+  and returns the bytes. It needs no `publish` or `relays` config.
+- **The agent only fetches public http(s) addresses**, and checks each
+  redirect hop, so a broker that is wrong or taken over cannot make it read
+  something on the home network. The link itself is plain HTTP with a bearer
+  token: run it over a VPN such as Tailscale.
+- **It is the same fetcher**, with the same user agent, caps and retries. It
+  gets past a block on the server's address, and nothing else.
+
+Tried with `serve`'s half on a DigitalOcean machine and the agent on a home
+line, against two sites that refused the server: every feed, page and image
+came back.
+
 ## What survives, what does not
 
 Souspli's article body is six block kinds of plain text plus named image/video
