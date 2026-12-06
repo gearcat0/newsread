@@ -264,6 +264,10 @@ State, including what is staged, announced, who subscribed and the relay cursors
 is kept in `state/newsread.json` (v2; a v1 file migrates on load). Each step
 resumes where it stopped.
 
+A seed box that was down or broken when an article was staged gets it later:
+each pass adds the announced torrents a box never took. A box that refuses
+three in a row is left until the next pass.
+
 ### Checking a seed box
 
 ```sh

@@ -12,7 +12,7 @@ import { Deluge } from '../src/publish/seedbox/deluge.js'
 import { Rtorrent, xmlRpcCall, xmlRpcResult } from '../src/publish/seedbox/rtorrent.js'
 import { DirWebSeed, S3WebSeed, SshWebSeed, shellQuote, signV4, type SshRunner } from '../src/publish/webseed.js'
 import { bodySummary, failed, type FetchLike } from '../src/publish/types.js'
-import { createPublisher, stage, type Publisher } from '../src/publish/index.js'
+import { createPublisher, refill, stage, type Publisher } from '../src/publish/index.js'
 import { defineConfig } from '../src/config.js'
 
 interface Call {
@@ -294,6 +294,51 @@ describe('stage', () => {
     expect(lines.at(-1)).toMatch(/^staged article-01234567\.thing \([0-9a-f]{40}\) on 2 of 3 seed boxes$/)
     await stage({ ...some, boxes: [box('a', true)] }, input, new Date('2026-12-06T00:00:00Z'), log)
     expect(lines.at(-1)).toMatch(/\) on 1 seed box$/)
+  })
+})
+
+describe('refill', () => {
+  it('leaves a box that keeps refusing until the next pass; one torrent it will not take does not hold up the rest', async () => {
+    const dir = mkdtempSync(join(process.env['NEWSREAD_TEST_TMP'] ?? tmpdir(), 'newsread-refill-'))
+    const webseed = new DirWebSeed({ dir: join(dir, 'www'), baseUrl: 'https://seed.example/t' })
+    const lines: string[] = []
+    const log = { info: (m: string) => void lines.push(m), warn: (m: string) => void lines.push(`warn: ${m}`) }
+    const now = new Date('2026-12-06T00:00:00Z')
+    const asked: string[] = []
+    let refuse: (hash: string) => boolean = () => true
+    const dl = {
+      name: 'dl',
+      kind: 'fake' as const,
+      add: async (_m: Uint8Array, h: string) => {
+        asked.push(h)
+        if (refuse(h)) throw new Error('dl: no')
+      },
+      progress: async () => 0,
+      remove: async () => undefined
+    }
+    const p: Publisher = { webseed, boxes: [dl], trackers: [], seedTimeoutMs: 1 }
+    const recs = []
+    for (const n of [1, 2, 3, 4, 5]) recs.push(await stage(p, { tar: new Uint8Array(2048).fill(n), envelopeHash: `0${n}`.repeat(32), type: 'article', outFile: join(dir, `s${n}.thing`) }, now, log))
+    const h = recs.map((r) => r.infohash)
+    asked.length = lines.length = 0
+
+    expect(await refill(p, recs, now, log)).toBe(0) // down: three questions, not five, and one line
+    expect(asked).toEqual(h.slice(0, 3))
+    expect(lines).toEqual(['warn: dl: still missing 5 announced torrents: dl: no'])
+
+    asked.length = lines.length = 0
+    refuse = (x) => x === h[1] // one torrent the box will never take
+    expect(await refill(p, recs, now, log)).toBe(4)
+    expect(asked).toEqual(h)
+    expect(lines).toEqual(['dl: added 4 torrents it was missing', 'warn: dl: still missing 1 announced torrent: dl: no'])
+    expect(recs.map((r) => !!r.boxes['dl']?.added)).toEqual([true, false, true, true, true])
+
+    asked.length = lines.length = 0
+    refuse = () => false
+    expect(await refill(p, recs, now, log)).toBe(1)
+    expect(await refill(p, recs, now, log)).toBe(0) // nothing missing: nothing asked, nothing said
+    expect(asked).toEqual([h[1]])
+    expect(lines).toEqual(['dl: added 1 torrent it was missing'])
   })
 })
 
