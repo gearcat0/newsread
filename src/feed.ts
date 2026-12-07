@@ -1,5 +1,7 @@
-// RSS 2.0 / Atom / RSS 1.0 (RDF) → a flat list of items. Only what discovery
-// needs: link, title, dates, id. Everything else comes from the article page.
+// RSS 2.0 / Atom / RSS 1.0 (RDF) / sitemap → a flat list of items. Only what
+// discovery needs: link, title, dates, id. Everything else comes from the
+// article page. A sitemap is accepted because some sites publish no feed, only
+// a (Google News) sitemap; a sitemap index lists further sitemaps instead.
 import { XMLParser } from 'fast-xml-parser'
 import { resolveHttp } from './util/url.js'
 import { normalizeText, decodeEntities } from './util/text.js'
@@ -13,9 +15,22 @@ export interface FeedItem {
   id?: string
 }
 
+export interface SitemapRef {
+  url: string
+  lastmod?: string
+}
+
 export interface ParsedFeed {
   title?: string
   items: FeedItem[]
+  /**
+   * Set for a sitemap. Unlike a feed it may list a site's whole history and
+   * pages that are not articles, so discovery only takes its recent, dated
+   * entries.
+   */
+  sitemap?: true
+  /** A sitemap index: the sitemaps it lists, and no items. */
+  sitemaps?: SitemapRef[]
 }
 
 export class FeedError extends Error {
@@ -28,7 +43,9 @@ const ARRAY_PATHS = new Set([
   'feed.entry.link',
   'feed.link',
   'rdf:RDF.item',
-  'RDF.item'
+  'RDF.item',
+  'urlset.url',
+  'sitemapindex.sitemap'
 ])
 
 const parser = new XMLParser({
@@ -150,5 +167,35 @@ export function parseFeed(xml: string, feedUrl: string): ParsedFeed {
     return title ? { title, items } : { items }
   }
 
-  throw new FeedError('not an RSS, Atom or RDF feed')
+  const urlset = doc['urlset'] as Node | undefined
+  if (urlset) {
+    for (const u of (urlset['url'] as Node[] | undefined) ?? []) {
+      const url = resolveHttp(str(u['loc']), feedUrl)
+      if (!url) continue
+      const item: FeedItem = { url }
+      const news = u['news:news'] as Node | undefined
+      const title = stripTags(str(news?.['news:title']))
+      if (title) item.title = title
+      const pub = str(news?.['news:publication_date'])
+      if (pub) item.published = pub
+      const upd = str(u['lastmod'])
+      if (upd) item.updated = upd
+      items.push(item)
+    }
+    return { items, sitemap: true }
+  }
+
+  const index = doc['sitemapindex'] as Node | undefined
+  if (index) {
+    const sitemaps: SitemapRef[] = []
+    for (const sm of (index['sitemap'] as Node[] | undefined) ?? []) {
+      const url = resolveHttp(str(sm['loc']), feedUrl)
+      if (!url) continue
+      const lastmod = str(sm['lastmod'])
+      sitemaps.push(lastmod ? { url, lastmod } : { url })
+    }
+    return { items: [], sitemap: true, sitemaps }
+  }
+
+  throw new FeedError('not an RSS, Atom or RDF feed, nor a sitemap')
 }

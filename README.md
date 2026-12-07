@@ -55,6 +55,13 @@ export default defineConfig({
 })
 ```
 
+A `feeds` entry is usually RSS or Atom. For a site that publishes neither it
+may be a sitemap, most usefully a Google News one, or a sitemap index. A
+sitemap can list a site's whole history, so only entries dated within the last
+three days are taken, and only the sitemaps of an index that changed in that
+time are read. Sitemaps also list pages that are not stories: say which are
+with `urlFilter`.
+
 Global options (with defaults) are in `src/config.ts`: `outDir: 'out'`,
 `stateFile: 'state/newsread.json'`, `identityFile: '$XDG_CONFIG_HOME/newsread/identity.key'`,
 `perHostDelayMs: 2000`, `timeoutMs: 20000`, `maxHtmlBytes: 3 MiB`, media caps,
